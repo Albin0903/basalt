@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "basalt/models/qwen4exp/kernels/pilora_l39.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/host_plan.hpp"
@@ -90,6 +91,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: geometry differs from the artifact's"; return false;
     }
     cudaGetDevice(&m.device);
+    if (!basalt::kernels::pilora_l39_ensure_cuda(err)) return false;
     if (stage_le_ < 0) stage_le_ = g.n_layers;
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";

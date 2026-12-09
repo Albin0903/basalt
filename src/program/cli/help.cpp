@@ -125,6 +125,7 @@ void usage() {
                  "  --release-vram-commit  --serve, Windows: give back the system commit WDDM charges for every GPU\n"
                  "                       allocation (its eviction backing), once loaded and between requests; if another\n"
                  "                       program then pushes the engine's VRAM out, the engine can hang\n"
+                 "  --pilora FILE        opt-in runtime FP32 layer-39 Q/V LoRA adapter binary (e.g. Pi-LoRA)\n"
                  "  --max-running N      --serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n"
                  "                       1 is the same as leaving it out).\n"
                  "                       The slots come from the model's KV pool, made beside one conversation of the\n"

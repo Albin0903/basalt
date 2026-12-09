@@ -357,7 +357,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             void* pl = dev(kernels::nvfp4p::bytes(rows, K), ok);
             float* sc = (float*) dev(sizeof(float), ok);
             if (!ok) { err = "dflash2: out of device memory"; return m; }
-            kernels::nvfp4p::from_q8(w_ + off, rows, K, pl, sc, nullptr);
+            kernels::nvfp4p::from_q8(w, rows, K, pl, sc, nullptr);
             m.w = (const uint8_t*) pl;
             m.scale = sc;
             m.fmt = wg::Format::Nvfp4;
