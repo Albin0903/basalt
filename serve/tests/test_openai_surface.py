@@ -110,6 +110,9 @@ class Surface(unittest.TestCase):
         status, listing = self.get("/v1/models")
         self.assertEqual(status, 200)
         for row in listing["data"]:
+            self.assertEqual(row["context_length"], row["meta"]["n_ctx"])
+            self.assertEqual(row["reasoning"]["supported_efforts"],
+                             ["none", "low", "medium", "high", "xhigh", "max"])
             status, one = self.get(f"/v1/models/{row['id']}")
             self.assertEqual(status, 200)
             self.assertEqual(one["id"], row["id"])

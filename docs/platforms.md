@@ -119,13 +119,12 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is
   re-recorded or retuned from one machine. `gqa_attn_parity`'s frozen hashes have a set for each library's draws and take the MSVC
   one on this machine, so its difference is not the draws: the runs that read the int8 cache answer the recorded bits and the ones
-  that read the fp16 cache do not. The failure of the engine itself is `dense_tc_parity`'s check of the shared expert's
-  swiglu-down at 1024 columns, where every narrow-window comparison differs from the same rows of the 32-wide window, fused
-  (T=1,2,3) and unfused (T=1,3,4,8) alike, while at 512 columns they are all bitwise equal. Up to three columns the int8-row form
-  runs `native_i8row_mmvq`'s own gemv kernel and beyond that `launch_q8p_chain`, whose tile is picked by how its blocks fill the
-  card. The wide run is the wrong side of it: at 1024 columns its 32-wide window leaves the output at zeros, with no error from
-  either launch, where the same rows at 1, 3, 4 and 8 columns come out as they do at every other shape. The tile the SM count picks
-  for the wide run here is one a card with more than 64 of them never takes, and it is the one that answers nothing.
+  that read the fp16 cache do not. An earlier `dense_tc_parity` run reported 22 differing columns for shared-expert
+  swiglu-down at 1024 -> 4096. Its fixture copied weights and activations with synchronous `cudaMemcpy` to the default stream,
+  then launched work on a nonblocking stream, so the input uploads were not ordered with the tested kernels. The fixture now queues
+  those uploads with `cudaMemcpyAsync` on the same stream. Rebuilt for Windows ARM64 with `CMAKE_CUDA_ARCHITECTURES=121`, the
+  complete `dense_tc_parity` test passed four consecutive runs, including both 512 -> 2048 and 1024 -> 4096. The earlier mismatch
+  is therefore not evidence of an engine defect, and no MMVQ dispatch workaround is warranted from that result.
 
 ## Building on Windows
 

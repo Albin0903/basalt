@@ -11,7 +11,13 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
+from serve.models.ernie55 import Ernie55
+from serve.models.gemma4 import Gemma4
+from serve.models.glm5next import Glm5Next
+from serve.models.hy4flash import Hy4Flash
+from serve.models.inkling2 import Inkling2
 from serve.models.qwen import Qwen
+from serve.models.qwen4 import Qwen4
 from serve.router import Router
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -97,6 +103,25 @@ class Caps(unittest.TestCase):
             router.stop()
             httpd.shutdown()
             httpd.server_close()
+
+
+class EffortTiers(unittest.TestCase):
+    def test_every_dialect_lists_the_effort_tiers_it_accepts(self):
+        for dialect in (Qwen(), Qwen4(), DeepSeek41(), Ernie55(), Glm5Next(), Hy4Flash()):
+            self.assertEqual(dialect.supported_efforts(), ["none", "low", "medium", "high", "xhigh", "max"],
+                             dialect.name)
+
+    def test_minimal_and_switch_only_dialects_are_distinguished(self):
+        self.assertEqual(Inkling2().supported_efforts(),
+                         ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+        self.assertFalse(Gemma4.caps["supports_reasoning_effort"])
+        self.assertEqual(Gemma4().supported_efforts(), ["none"])
+
+    def test_aliased_effort_is_reported_in_client_vocabulary(self):
+        dialect = Qwen4()
+        self.assertEqual(dialect.effort_level("medium"), "high")
+        self.assertEqual(dialect.effort_level("max"), "xhigh")
+        self.assertIn("medium", dialect.supported_efforts())
 
 
 class Budget(unittest.TestCase):

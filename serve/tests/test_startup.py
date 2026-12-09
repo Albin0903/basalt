@@ -168,14 +168,29 @@ class RegistryRules(unittest.TestCase):
         r = Registry([("A", "a", 524288), ("B", "b")])
         self.assertEqual(r.placeholder(r.slots[0], 0)["meta"]["n_ctx"], 524288)
         self.assertEqual(r.placeholder(r.slots[1], 0)["meta"]["n_ctx"], 0)
+        self.assertEqual(r.placeholder(r.slots[0], 0)["context_length"], 524288)
+        self.assertNotIn("context_length", r.placeholder(r.slots[1], 0))
         svc = service("A")
         svc.loading = True
         svc.engine.max_context = 0
         svc.engine.configured_ctx = 524288
         self.assertEqual(svc.model_entry()["status"]["value"], "loading")
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 524288)
+        self.assertEqual(svc.model_entry()["context_length"], 524288)
         svc.engine.known_ctx = 262144
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
+        self.assertEqual(svc.model_entry()["context_length"], 262144)
+
+    def test_model_entry_reports_effort_tiers_and_omits_unknown_context(self):
+        svc = service("A")
+        svc.engine.max_context = 0
+        svc.engine.known_ctx = 0
+        svc.engine.configured_ctx = 0
+        row = svc.model_entry()
+        self.assertEqual(row["reasoning"]["supported_efforts"],
+                         ["none", "low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(row["meta"]["n_ctx"], 0)
+        self.assertNotIn("context_length", row)
 
 
 class BackgroundChecks(unittest.TestCase):

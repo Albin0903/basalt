@@ -4,6 +4,8 @@ The server picks one from the model file's architecture; a file of an unknown ar
 """
 from __future__ import annotations
 
+from serve import frontend
+
 
 CHAT_PROTOCOL_KEY = "tokenizer.chat_protocol"      # the pack's gguf_kv key naming the protocol its chat is written in
 PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4"}         # a pre-tokenizer only one chat protocol's models use -> that protocol
@@ -56,6 +58,18 @@ class Dialect:
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return "xhigh" if level in ("high", "max") else level
+
+    def supported_efforts(self) -> list[str]:
+        """The reasoning effort tiers this dialect accepts, for /v1/models."""
+        if not self.caps["supports_reasoning_effort"]:
+            return ["none"]
+        tiers = ["none"]
+        for tier in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            if tier == "minimal" and not self.minimal_effort:
+                continue
+            self.effort_level(frontend.EFFORT[tier])
+            tiers.append(tier)
+        return tiers
 
     def template(self, source: str):
         """The prompt renderer: an object with `render(messages, tools=, add_generation_prompt=, **kwargs)` and
