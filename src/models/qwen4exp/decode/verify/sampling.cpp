@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -66,7 +67,12 @@ void Verifier::set_head_keep(int keep) {
 bool Verifier::head_exact_again() const {
     if (!head_screened_) return true;
     const OnDevice on_device(device_);
-    basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
+    if (head_->i8() != nullptr) {
+        basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
+        basalt::kernels::w8a8_head(head_->i8(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);
+    }
+    else
+        basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
     head_screened_ = false;
     return cudaPeekAtLastError() == cudaSuccess;
 }

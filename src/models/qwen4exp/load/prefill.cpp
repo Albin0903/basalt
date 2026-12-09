@@ -1,3 +1,4 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -53,6 +54,18 @@ int prefill(Context& context) {
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
             }
             const int64_t blob = (int64_t) basalt::kernels::cpu::expert_layout().max_blob;
+            if (k > 0) {
+                size_t fb = 0, tb = 0;
+                const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk);
+                const uint64_t extra = ((uint64_t) o.vram_reserve_mib << 20) + (2ull << 30);
+                if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess && (uint64_t) fb >= need + extra) {
+                    basalt::log::info("basalt generate", "prompt path keeps its own buffers (%.2f GiB of %.2f GiB free): no loan",
+                                      (double) need / 1073741824.0, (double) fb / 1073741824.0);
+                    k = 0;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
             if (k > 0) {   // the lent slots are refilled after the prompt
                 const int32_t first = (int32_t) (xcache.slots() - k);
                 for (size_t i = 0; i < host_res.size(); ++i)

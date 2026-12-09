@@ -52,93 +52,95 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                                                                     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                                                                     const uint8_t* __restrict__ x) {
     static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
-    using C = Chain<CH>;
-    constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
-    __shared__ __align__(16) int8_t codes[T][K];
-    __shared__ float dsc[T][NB];
-    __shared__ float part[kRowsPerCta][T][32];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    constexpr int K = CH * 512;
+    constexpr int NB = K / 32;
+    constexpr int Q = CH == 8 ? 6 : 2;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     // blockIdx.y: the window's tile of T columns (a column's dots and sums are its own: its bits do not depend on the tile)
     x += (size_t) blockIdx.y * T * NB * kQ81B;
     const int g = blockIdx.x * kRowsPerCta + warp;
+    const bool valid = g < n0 + n1;
     const bool second = g >= n0;
-    const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
+    const int row = second ? g - n0 : g;
+    const int n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
-    uint4 wv[CH];
-    if (g < n0 + n1) {
-        const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * CH * 16;
-#pragma unroll
-        for (int i = 0; i < CH; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
-    }
-    const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
+    const uint8_t* wr = valid ? (wm + (size_t) row * K + (size_t) lane * 16) : nullptr;
+
+    // Prefetch first coalesced 512-byte warp line + row scale before PDL wait (weights are constant)
+    uint4 w_next = valid ? __ldg(reinterpret_cast<const uint4*>(wr)) : make_uint4(0, 0, 0, 0);
+    const float rscale = valid ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
+
     pdl_wait();
     pdl_launch_dependents();
-    float* y = (second ? y1 : y0) + (size_t) blockIdx.y * T * n_out;   // the output pointers only after the wait (pdl_order)
-    // stage the window: block b of token t -> its 32 codes and its scale
-    for (int u = tid; u < T * NB; u += kRowsPerCta * 32) {
-        const int t = u / NB, b = u - t * NB;
-        const uint8_t* blk = x + ((size_t) t * NB + b) * kQ81B;
-        dsc[t][b] = __half2float(*reinterpret_cast<const __half*>(blk));
-        const uint32_t* q = reinterpret_cast<const uint32_t*>(blk + 4);
-        uint4 a0, a1;
-        a0.x = q[0]; a0.y = q[1]; a0.z = q[2]; a0.w = q[3];
-        a1.x = q[4]; a1.y = q[5]; a1.z = q[6]; a1.w = q[7];
-        *reinterpret_cast<uint4*>(&codes[t][C::chunk_off(b / NBL, 2 * (b % NBL))]) = a0;
-        *reinterpret_cast<uint4*>(&codes[t][C::chunk_off(b / NBL, 2 * (b % NBL) + 1)]) = a1;
-    }
-    __syncthreads();
-    if (g >= n0 + n1) return;
-    // the exact dots of the lane's blocks
-    int dot[T][NBL];
-#pragma unroll
-    for (int t = 0; t < T; ++t)
-#pragma unroll
-        for (int k = 0; k < NBL; ++k) {
-            const uint4 a0 = *reinterpret_cast<const uint4*>(&codes[t][C::chunk_off(lane, 2 * k)]);
-            const uint4 a1 = *reinterpret_cast<const uint4*>(&codes[t][C::chunk_off(lane, 2 * k + 1)]);
-            const uint4 b0 = wv[2 * k], b1 = wv[2 * k + 1];
-            int s = __dp4a((int) b0.x, (int) a0.x, 0);
-            s = __dp4a((int) b0.y, (int) a0.y, s);
-            s = __dp4a((int) b0.z, (int) a0.z, s);
-            s = __dp4a((int) b0.w, (int) a0.w, s);
-            s = __dp4a((int) b1.x, (int) a1.x, s);
-            s = __dp4a((int) b1.y, (int) a1.y, s);
-            s = __dp4a((int) b1.z, (int) a1.z, s);
-            s = __dp4a((int) b1.w, (int) a1.w, s);
-            dot[t][k] = s;
-        }
-    // each logical warp's chain, lane after lane
-    const int my_step = C::step(lane), pred = C::pred(lane) & 31;
+
+    if (!valid) return;
+    float* y = (second ? y1 : y0) + (size_t) blockIdx.y * T * n_out;   // output pointers only after PDL wait
+
+    // Lane (8 * hb + q) accumulates logical warp (q, hb) in exact dense_tc order:
+    // chunks c = q, q + Q, ..., blocks 4*hb + 0..3 within each chunk.
     float acc[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+
+    const int blk_in_chunk = lane >> 1;
+    const int half_off = 4 + (lane & 1) * 16;
+    const int hb_base = lane & ~7;       // 8 * hb (hb = lane >> 3 in 0..3)
+    const int q_lane = lane & 7;         // 0..7; lanes 0..Q-1 hold logical warps (q, hb)
+
 #pragma unroll
-    for (int st = 0; st < C::kSteps; ++st) {
+    for (int c = 0; c < CH; ++c) {
+        const uint4 wv = w_next;
+        if (c + 1 < CH) {
+            w_next = __ldg(reinterpret_cast<const uint4*>(wr + (size_t) (c + 1) * 512));
+        }
+        const int b = c * 16 + blk_in_chunk;
+        const int q_c = c % Q;
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const float in = __shfl_sync(0xffffffffu, acc[t], pred);
-            if (my_step == st) {
-                float a = st == 0 ? 0.0f : in;
-#pragma unroll
-                for (int k = 0; k < NBL; ++k) a = fmaf(dsc[t][lane * NBL + k], (float) dot[t][k], a);
+            const uint8_t* xblk = x + ((size_t) t * NB + b) * kQ81B;
+            const uint32_t* aq = reinterpret_cast<const uint32_t*>(xblk + half_off);
+            int d = __dp4a((int) wv.x, (int) aq[0], 0);
+            d = __dp4a((int) wv.y, (int) aq[1], d);
+            d = __dp4a((int) wv.z, (int) aq[2], d);
+            d = __dp4a((int) wv.w, (int) aq[3], d);
+            const int d_pair = d + __shfl_xor_sync(0xffffffffu, d, 1);
+            const float ds = (lane & 1) == 0 ? __half2float(*reinterpret_cast<const __half*>(xblk)) : 0.0f;
+            // Exact dense_tc sequential FMA order over the 4 blocks (4*hb + 0..3) of chunk c
+            const float ds0 = __shfl_sync(0xffffffffu, ds, hb_base + 0);
+            const int   dp0 = __shfl_sync(0xffffffffu, d_pair, hb_base + 0);
+            const float ds1 = __shfl_sync(0xffffffffu, ds, hb_base + 2);
+            const int   dp1 = __shfl_sync(0xffffffffu, d_pair, hb_base + 2);
+            const float ds2 = __shfl_sync(0xffffffffu, ds, hb_base + 4);
+            const int   dp2 = __shfl_sync(0xffffffffu, d_pair, hb_base + 4);
+            const float ds3 = __shfl_sync(0xffffffffu, ds, hb_base + 6);
+            const int   dp3 = __shfl_sync(0xffffffffu, d_pair, hb_base + 6);
+            if (q_lane == q_c) {
+                float a = acc[t];
+                a = fmaf(ds0, (float) dp0, a);
+                a = fmaf(ds1, (float) dp1, a);
+                a = fmaf(ds2, (float) dp2, a);
+                a = fmaf(ds3, (float) dp3, a);
                 acc[t] = a;
             }
         }
     }
+
+    // Exact dense_tc final reduction: h[hb] = sum_{q=0..Q-1} acc(q, hb), then (h[0]+h[1]) + (h[2]+h[3]), then * rscale
 #pragma unroll
-    for (int t = 0; t < T; ++t) part[warp][t][lane] = acc[t];
-    __syncwarp();
-    if (lane < T) {   // the logical warps' sums: h = w(0, h) + w(1, h) + .., then (h0 + h1) + (h2 + h3)
-        const float* pw = part[warp][lane];
-        float h[4];
+    for (int t = 0; t < T; ++t) {
+        float h = __shfl_sync(0xffffffffu, acc[t], hb_base);
 #pragma unroll
-        for (int hb = 0; hb < 4; ++hb) {
-            float v = pw[C::last(0, hb)];
-#pragma unroll
-            for (int q = 1; q < C::Q; ++q) v += pw[C::last(q, hb)];
-            h[hb] = v;
+        for (int q = 1; q < Q; ++q) {
+            h += __shfl_sync(0xffffffffu, acc[t], hb_base + q);
         }
-        y[(size_t) lane * n_out + row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
+        const float h0 = __shfl_sync(0xffffffffu, h, 0);
+        const float h1 = __shfl_sync(0xffffffffu, h, 8);
+        const float h2 = __shfl_sync(0xffffffffu, h, 16);
+        const float h3 = __shfl_sync(0xffffffffu, h, 24);
+        if (lane == 0) {
+            y[(size_t) t * n_out + row] = __fmul_rn((h0 + h1) + (h2 + h3), rscale);
+        }
     }
 }
 

@@ -65,6 +65,7 @@ const void* w8a8_plane(const void* key, int n_in, int ncols);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
+void w8a8_vhead(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, const int32_t* keep_d, const int32_t* seed_tok, int n_seed, float* y, void* stream);
 /// w8a8_head over the rows ids[0, n_rows) of the plane's n_out (y[t * n_rows + i] scores row ids[i]; a negative id scores
 /// row 0), read in place: the same kernel and bits as those rows of w8a8_head, at most 8 columns.
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,

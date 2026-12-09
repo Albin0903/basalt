@@ -111,10 +111,20 @@ bool Prefill::Run::Chunk::inputs() {
     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
-    if (ple_on && !ple_next.valid())
+    if (ple_on && m.ple_dev != nullptr && m.ple_tok_dev != nullptr) {
+        m.ple_tok_host[0] = prev[0];
+        m.ple_tok_host[1] = prev[1];
+        for (int64_t t = 0; t < T; ++t) m.ple_tok_host[(size_t) (t + 2)] = (int32_t) tokens[c0 + t];
+        if (cudaMemcpyAsync(m.ple_tok_dev, m.ple_tok_host.data(), (size_t) (T + 2) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+            err = "prefill: the PLE token id upload failed";
+            return false;
+        }
+    } else if (ple_on && !ple_next.valid()) {
         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
             return run.ple_gather(c0, b, run.ple_next_err);
         });
+    }
     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
     for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
     return true;

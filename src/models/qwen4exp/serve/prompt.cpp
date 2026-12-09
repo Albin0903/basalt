@@ -150,18 +150,19 @@ int QfnEngine::init_prompt() {
                 p.first = (int32_t) (p.cache->slots() - part_slots(p, chunk));
                 p.first_now = p.first;
             }
-            // a split stage whose card still has room for the chunk's buffers (its cache already holds every
-            // expert of its layers, so auto stopped short of its VRAM) keeps them as its own instead of borrowing
-            // cache slots: nothing of it is lent, streamed during the prompt or refilled after it.  Room = the
-            // buffers + 1.5 GiB (the verify windows, the draft head, cuBLAS workspaces made after this).  Layer
-            // splits only - one GPU keeps its loan.
-            if (pf_parts.size() > 1) {
+            // Any GPU/stage whose card still has ample free VRAM for the chunk's buffers (e.g. a 128 GiB
+            // DGX Spark or a split stage whose cache already holds every expert) keeps them as its own instead
+            // of borrowing cache slots: nothing is lent, streamed during prefill, or refilled after it.
+            // On a single GPU we require reserve + 2.0 GiB headroom so 24 GiB cards still borrow safely.
+            {
+                const uint64_t extra = pf_parts.size() > 1 ? (3ull << 29)
+                                                           : ((uint64_t) o.vram_reserve_mib << 20) + (2ull << 30);
                 for (PfPart& p : pf_parts) {
                     const basalt::core::OnDevice on(p.dev);
                     size_t fb = 0, tb = 0;
                     if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
                     const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
-                    if ((uint64_t) fb >= need + (3ull << 29)) {
+                    if ((uint64_t) fb >= need + extra) {
                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                              "%.2f GiB free): no loan", p.dev < 0 ? 0 : p.dev,
                                      (double) need / 1073741824.0, (double) fb / 1073741824.0);

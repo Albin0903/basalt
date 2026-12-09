@@ -3312,6 +3312,17 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
+    if constexpr (TG == 8) {   // Q8_0 n_embd 2048 (64 blocks * 4 calls = 256): unrolled row + PDL launch dependents
+        if (!g_old_kernels && L.n_embd == 2048) {
+            if (rows2 && L.n_ff % 2 == 0) {
+                const dim3 g2((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), grid.y);
+                native_gu_rows2_kernel<8, 256><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            }
+            native_gu_multi_kernel<8, false, 256><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     if constexpr (TG == 39) {   // MXFP4 n_embd 2048 (64 blocks * 2 calls = 128): unrolled row + PDL launch dependents
         if (!g_old_kernels && L.n_embd == 2048) {
             native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -3344,7 +3355,8 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
     if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
-    else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
+    else if constexpr (TD == 8) return (L.n_ff == 1152 && L.n_embd == 2304) || L.n_ff == 512;   // Q8_0: 144 (1152) or 64 (512) calls
+    else if constexpr (TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // MXFP8 at 1152 x 2304: 144 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
 }
@@ -3361,6 +3373,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             if (L.n_ff == 512) {   // 32 calls a row
                 if (dep) launch_dependent(native_down_sub8_kernel<40, true, 32>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
+        if constexpr (TD == 8) {
+            if (L.n_ff == 512) {   // 64 calls a row (16 q8_0 blocks * 4 calls)
+                if (dep) launch_dependent(native_down_sub8_kernel<8, true, 64>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_sub8_kernel<8, false, 64><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }

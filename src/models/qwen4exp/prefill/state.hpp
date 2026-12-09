@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
@@ -162,6 +163,10 @@ struct Prefill::Impl {
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
+    // GPU-side PLE gather (--ple-io ram): device-registered table + [prev0, prev1, tok_0..tok_{T-1}]
+    const basalt::kernels::PleDev* ple_dev = nullptr;
+    int32_t* ple_tok_dev = nullptr;
+    std::vector<int32_t> ple_tok_host;
     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
     bool peer_share = true;                  // set_peer_share
     core::PeerExperts* ring_peer = nullptr;  // --peer-exclusive: experts held only there are copied from its memory

@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -21,17 +22,24 @@ using namespace detail;
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
-    // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
-    // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
-    auto part = [&](int64_t a, int64_t b, std::string& pe) {
+    uint32_t* const ids = m.ple_rows[buf].data();
+    // Compute all ngram row IDs first (cheap arithmetic), then let PleTable::gather_rows fan out across all 16
+    // GatherPool workers in one lock-free sweep without 8 outer threads serializing on GatherPool::call_mu!
+    auto make_ids = [&](int64_t a, int64_t b) {
         int32_t pv[2] = {at(c0 + a), at(c0 + a + 1)};
-        uint32_t* const ids = m.ple_rows[buf].data();
         for (int64_t t = a; t < b; ++t) {
             const int32_t tok = (int32_t) tokens[c0 + t];
             basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, ids + t * basalt::kernels::PLE_N_HEADS);
             pv[0] = pv[1];
             pv[1] = tok;
         }
+    };
+    if (ss.ple.table->cache_rows() == 0) {   // RAM-backed table: 16-worker GatherPool handles full parallelism
+        make_ids(0, T);
+        return ss.ple.table->gather_rows(ids, (size_t) T, m.ple_emb_host[buf], e);
+    }
+    auto part = [&](int64_t a, int64_t b, std::string& pe) {
+        make_ids(a, b);
         return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
                                          m.ple_emb_host[buf] + a * N, pe);
     };
@@ -55,6 +63,20 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     if (!ple_pending) return true;
     ple_pending = false;
     const auto tp = Clock::now();
+    if (m.ple_dev != nullptr && m.ple_tok_dev != nullptr) {
+        try {
+            for (int64_t t0 = 0; t0 < T; t0 += 32768) {
+                const int nb = (int) std::min<int64_t>(32768, T - t0);
+                basalt::kernels::ple_dev_gather(*m.ple_dev, m.ple_tok_dev + 2 + t0, m.ple_tok_dev + t0, nb,
+                                                m.ple_emb + t0 * N, m.cs);
+            }
+        } catch (const std::exception& e) {
+            err = std::string("prefill PLE device gather: ") + e.what();
+            return false;
+        }
+        owner.stats_.ms_ple += ms_since(tp);
+        return true;
+    }
     if (!ple_next.get()) {
         err = ple_next_err;
         return false;

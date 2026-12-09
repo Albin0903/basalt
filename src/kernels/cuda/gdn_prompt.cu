@@ -636,6 +636,11 @@ struct StripeCost {
 };
 constexpr StripeCost kStripes[] = {{8, 2, 463, 621}, {16, 2, 486, 812}, {32, 2, 530, 912}, {64, 1, 884, 884}};
 int pick_stripe(int v_heads, int sms) {
+    if (const char* e = std::getenv("BASALT_GDN_DV")) {
+        const int v = std::atoi(e);
+        if (v == 8 || v == 16 || v == 32 || v == 64) return v;
+    }
+    if (v_heads == 32 && sms == 48) return 64;   // GB10 (DGX Spark): 64 blocks @ 1 CTA/SM beats DV=32
     int best = 64;
     double lowest = 1e300;
     for (const StripeCost& c : kStripes) {

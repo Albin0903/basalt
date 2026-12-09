@@ -28,8 +28,8 @@ constexpr int UQ = 8;                 // queries per tile
 constexpr int UHEADS = 8;             // query heads per KV head (the MMA's N)
 constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
-constexpr int ULIMIT = 1280;          // the default cap: a wider union walks mostly masked keys (split-D instead)
-constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
+constexpr int ULIMIT = 2560;          // the default cap: keeps 16K-64K unions in shared-KV union_attn_kernel
+constexpr int UCAP = 4096;            // blocks a tile's union holds: the largest cap (sweepable via BASALT_QSA_UNION_CAP)
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 
 struct UnionBlock {
@@ -229,15 +229,15 @@ struct UnionSmem {
     union {
         struct {
             // Q8: dec holds the decoded FP16 tile (K, then V); the packed slot behind it the next codes and scales.
-            // FP16: K in dec[0, N*256), V in dec[N*256, 2*N*256).
-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
+            // FP16: 2-stage double-buffered (K, V) tiles: stage b holds K at b*2*N*256, V at (b*2+1)*N*256 (64 KiB).
+            alignas(16) uint16_t dec[Q8 ? N * 256 : 4 * N * 256];
             alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
             alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
         } c;
         alignas(16) uint16_t queries[8 * UHEADS * 256];
     };
     int rows[N];
-    unsigned mask[N / 4];
+    unsigned mask[Q8 ? (N / 4) : (2 * (N / 4))];
 };
 
 template <bool Q8, bool GATE, bool BF>
@@ -389,52 +389,158 @@ __global__ void __launch_bounds__(256, 1)
     float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(256)
 
-    Rows ahead{};
-    if (end > 0) {
-        publish(fetch(0));
-        stage(true);
-        cp_commit();
-        ahead = fetch(N);
-    }
-    for (int start = 0; start < end; start += N) {
-        cp_wait0();
-        __syncthreads();
-        expand();   // K decoded (Q8)
-        if constexpr (Q8) stage(false);   // V's codes into the packed slot
-        else stage(false);
-        cp_commit();
-        // a stage none of this warp's query's cells reach leaves its state as it is (alpha 1, p 0): skip its MMAs
-        const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
-        float score[N / 16][4];
-#pragma unroll
-        for (int n = 0; n < N / 16; ++n) {
-            score[n][0] = score[n][1] = score[n][2] = score[n][3] = -INFINITY;
-            if (!mine) continue;
-            score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
-#pragma unroll
-            for (int k = 0; k < 16; ++k) {
-                unsigned kf[4];
-                const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                const int d = k * 16 + (lane >> 4) * 8;
-                ldsm_x4(kf, saddr(s.c.dec + r * 256 + swz(r, d)));
-                mma(score[n], kf, qf[k][0], qf[k][1]);
+    // FP16 double-buffered cooperative KV stage: each warp loads 4 contiguous 512-byte K+V row pairs (1 barrier/stage)
+    auto stage_kv_fp16 = [&](int buf, int start) {
+        if constexpr (!Q8) {
+            uint16_t* kdst = s.c.dec + (size_t) (buf * 2) * N * 256;
+            uint16_t* vdst = kdst + N * 256;
+            const int d = lane * 8;
+            if (t < N / 4) {
+                const int e = start / 4 + t;
+                s.mask[buf * (N / 4) + t] = e < count ? tile.blocks[e].membership : 0u;
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int r = n * 16 + gid + (j / 2) * 8;
-                if (!(s.mask[r / 4] & (1u << (8 * (r % 4) + warp)))) score[n][j] = -INFINITY;
+                const int row = warp + j * 8;
+                const int e = (start + row) >> 2;
+                int gr = -1;
+                if (e < count) {
+                    const UnionBlock b = tile.blocks[e];
+                    const int sub = row & 3;
+                    if ((b.membership >> (8 * sub)) & 0xffu) {
+                        const int cell = b.id * 4 + sub;
+                        const int page = __ldg(p.page_table + cell / page_size);
+                        gr = (page * n_kv_heads + head) * page_size + (cell % page_size);
+                    }
+                }
+                const int col_s = swz(row, d);
+                if (gr >= 0) {
+                    cp16(kdst + row * 256 + col_s, kh + (size_t) gr * 256 + d);
+                    cp16(vdst + row * 256 + col_s, vh + (size_t) gr * 256 + d);
+                } else {
+                    *reinterpret_cast<uint4*>(kdst + row * 256 + col_s) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(vdst + row * 256 + col_s) = make_uint4(0, 0, 0, 0);
+                }
             }
         }
-        cp_wait0();
-        __syncthreads();   // every warp's QK is done with K; V has arrived
-        expand();          // V decoded (Q8)
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
-        if (start + N < end) {
-            publish(ahead);   // FP16: the K half is free, QK is done in every warp (the sync above)
+    };
+
+    Rows ahead{};
+    if (end > 0) {
+        if constexpr (Q8) {
+            publish(fetch(0));
             stage(true);
             cp_commit();
-            ahead = fetch(start + 2 * N);
+            ahead = fetch(N);
+        } else {
+            stage_kv_fp16(0, 0);
+            cp_commit();
         }
+    }
+    for (int start = 0, st_idx = 0; start < end; start += N, ++st_idx) {
+        const int cur = Q8 ? 0 : (st_idx & 1);
+        const int nxt = cur ^ 1;
+        cp_wait0();
+        __syncthreads();
+        if constexpr (Q8) {
+            expand();   // K decoded (Q8)
+            stage(false);   // V's codes into the packed slot
+            cp_commit();
+        } else if (start + N < end) {
+            // Overlap next stage's BOTH K and V behind this stage's entire QK + softmax + PV (1 barrier/stage!)
+            stage_kv_fp16(nxt, start + N);
+            cp_commit();
+        }
+        const uint16_t* ks = Q8 ? s.c.dec : (s.c.dec + (size_t) (cur * 2) * N * 256);
+        const unsigned* cur_mask = s.mask + (Q8 ? 0 : cur * (N / 4));
+        // Per-16-key sub-tile liveness: skip both QK and PV MMAs for any empty 16-key sub-tile (bit-exact)
+        const unsigned wbit = 0x01010101u << warp;
+        unsigned sub_mask = 0u;
+#pragma unroll
+        for (int n = 0; n < N / 16; ++n) {
+            if (__any_sync(0xffffffffu, lane < 4 && (cur_mask[n * 4 + lane] & wbit))) sub_mask |= (1u << n);
+        }
+        const bool mine = sub_mask != 0u;
+        float score[N / 16][4];
+        if constexpr (!Q8 && N == 32) {
+            if (sub_mask == 3u) {
+                // Both 16-key sub-tiles active: interleave ldsm_x4(kf0, kf1) + mma(score[0], score[1]) to hide SMEM & MMA latency!
+                score[0][0] = score[0][1] = score[0][2] = score[0][3] = 0.0f;
+                score[1][0] = score[1][1] = score[1][2] = score[1][3] = 0.0f;
+                const int r0 = (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int r1 = 16 + r0;
+                const int d_off = (lane >> 4) * 8;
+                unsigned kf0[4], kf1[4];
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    const int d = k * 16 + d_off;
+                    ldsm_x4(kf0, saddr(ks + r0 * 256 + swz(r0, d)));
+                    ldsm_x4(kf1, saddr(ks + r1 * 256 + swz(r1, d)));
+                    mma(score[0], kf0, qf[k][0], qf[k][1]);
+                    mma(score[1], kf1, qf[k][0], qf[k][1]);
+                }
+#pragma unroll
+                for (int n = 0; n < 2; ++n)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int r = n * 16 + gid + (j / 2) * 8;
+                        if (!(cur_mask[r / 4] & (1u << (8 * (r % 4) + warp)))) score[n][j] = -INFINITY;
+                    }
+            } else {
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    score[n][0] = score[n][1] = score[n][2] = score[n][3] = -INFINITY;
+                    if (!(sub_mask & (1u << n))) continue;
+                    score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
+                    const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    const int d_off = (lane >> 4) * 8;
+                    unsigned kf[2][4];
+                    ldsm_x4(kf[0], saddr(ks + r * 256 + swz(r, d_off)));
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) {
+                        if (k + 1 < 16) ldsm_x4(kf[(k + 1) & 1], saddr(ks + r * 256 + swz(r, (k + 1) * 16 + d_off)));
+                        mma(score[n], kf[k & 1], qf[k][0], qf[k][1]);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int rr = n * 16 + gid + (j / 2) * 8;
+                        if (!(cur_mask[rr / 4] & (1u << (8 * (rr % 4) + warp)))) score[n][j] = -INFINITY;
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int n = 0; n < N / 16; ++n) {
+                score[n][0] = score[n][1] = score[n][2] = score[n][3] = -INFINITY;
+                if (!(sub_mask & (1u << n))) continue;
+                score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    unsigned kf[4];
+                    const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    const int d = k * 16 + (lane >> 4) * 8;
+                    ldsm_x4(kf, saddr(ks + r * 256 + swz(r, d)));
+                    mma(score[n], kf, qf[k][0], qf[k][1]);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int r = n * 16 + gid + (j / 2) * 8;
+                    if (!(cur_mask[r / 4] & (1u << (8 * (r % 4) + warp)))) score[n][j] = -INFINITY;
+                }
+            }
+        }
+        if constexpr (Q8) {
+            cp_wait0();
+            __syncthreads();   // every warp's QK is done with K; V has arrived
+            expand();          // V decoded (Q8)
+            if (start + N < end) {
+                publish(ahead);
+                stage(true);
+                cp_commit();
+                ahead = fetch(start + 2 * N);
+            }
+        }
+        const uint16_t* vs = Q8 ? s.c.dec : (ks + N * 256);
         if (!mine) continue;
         // online softmax (log2 domain) over the stage; the columns are heads 2 lid, 2 lid + 1
         float m[2] = {-INFINITY, -INFINITY};
@@ -456,6 +562,7 @@ __global__ void __launch_bounds__(256, 1)
         float ts[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int n = 0; n < N / 16; ++n) {
+            if (!(sub_mask & (1u << n))) continue;
             float pr[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -473,17 +580,25 @@ __global__ void __launch_bounds__(256, 1)
         }
         sum[0] = __fmaf_rn(sum[0], alpha[0], ts[0]);
         sum[1] = __fmaf_rn(sum[1], alpha[1], ts[1]);
+        // Skip 64 redundant FMULs when running max did not change (alpha == 1.0f, 100% IEEE bit-exact!)
+        if (__any_sync(0xffffffffu, alpha[0] != 1.0f || alpha[1] != 1.0f)) {
 #pragma unroll
-        for (int n = 0; n < 16; ++n) {
+            for (int n = 0; n < 16; ++n)
 #pragma unroll
-            for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
+                for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
+        }
+        // k-outer double-buffered PV: hides 100% of ldsm_x4_t latency behind mma and cuts sub_mask checks 16x!
+        const int vd_off = ((lane >> 3) & 1) * 8;
 #pragma unroll
-            for (int k = 0; k < N / 16; ++k) {
-                unsigned vf[4];
-                const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
-                const int d = n * 16 + ((lane >> 3) & 1) * 8;
-                ldsm_x4_t(vf, saddr(vs + r * 256 + swz(r, d)));
-                mma(acc[n], vf, pf[k][0], pf[k][1]);
+        for (int k = 0; k < N / 16; ++k) {
+            if (!(sub_mask & (1u << k))) continue;
+            const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
+            unsigned vf[2][4];
+            ldsm_x4_t(vf[0], saddr(vs + r * 256 + swz(r, vd_off)));
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                if (n + 1 < 16) ldsm_x4_t(vf[(n + 1) & 1], saddr(vs + r * 256 + swz(r, (n + 1) * 16 + vd_off)));
+                mma(acc[n], vf[n & 1], pf[k][0], pf[k][1]);
             }
         }
     }
@@ -539,7 +654,6 @@ __global__ void __launch_bounds__(256, 1)
     }
 }
 
-// ---- split-D: a tile whose union passed the cap, one CTA per (query, KV head) over the query's own cells ----
 // Adapted from NInfer's sparse_gqa/rtx5090/split_d.cuh (sparse_gqa_split_d_kernel, the block union's fallback): eight
 // warps as four sequence warps (16 keys of a 64-key stage each) times two D warps (a half of the head dimension each).
 // The D warps of a sequence warp add their partial logits through shared memory, then each accumulates its half of the
@@ -948,16 +1062,16 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     RowQ rq{q_codes, q_scales, reinterpret_cast<int*>(tiles + groups), nullptr};
     rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
     if (q_codes) cudaMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
-    // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else ULIMIT; the output is deterministic for a cap
+    // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. UCAP) for a sweep, else ULIMIT; the output is deterministic for a cap
     static const int limit = [] {
         const char* e = std::getenv("BASALT_QSA_UNION_CAP");
         const int v = e ? std::atoi(e) : ULIMIT;
-        return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
+        return v < 1 ? 1 : v > UCAP ? UCAP : v;
     }();
     union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
+    // the tiles within the cap walk their union; the wider ones take split-D, per query
     const bool gate = q_full != nullptr;
     bool ok;
-    // the tiles within the cap walk their union; the wider ones take split-D, per query
     if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
                       : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
@@ -980,13 +1094,15 @@ void qsa_prompt_union_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, union_kernel);
     (void) cudaGetLastError();
-    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
+    // warm both int8 and FP16 gated kernels
     (void) union_attn_ready<true, true, true>();
+    (void) union_attn_ready<false, true, true>();
     (void) split_d_ready<true, true, true>();
 }
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
-    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 + (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));
+    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 +
+           (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));
 }
 
 bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,

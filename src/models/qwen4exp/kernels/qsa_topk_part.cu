@@ -75,7 +75,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     }
     if (tid == 0) {
         uint64_t a = 0;
-        for (int j = 0; j < Items && !a; ++j) a = keys[j];
+#pragma unroll
+        for (int j = 0; j < Items; ++j) if (!a) a = keys[j];
         s.anchor = a;
     }
     __syncthreads();
