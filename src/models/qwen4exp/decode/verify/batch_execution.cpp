@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "basalt/core/gpu_wait.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -232,7 +233,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     const bool tail_sample = le_ >= g.n_layers;
     if (tail_sample && !sample_rows(R, err, false)) return false;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = basalt::core::stream_sync(cs_, lazy_batch_[(size_t) std::clamp(R, 0, 64)]);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }

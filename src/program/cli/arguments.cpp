@@ -3,6 +3,7 @@
 #include "tokens.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/gpu_wait.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
@@ -111,6 +112,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--gpu") o.gpu = next("--gpu");
         else if (a == "--gpu-mode") o.gpu_mode = next("--gpu-mode");
         else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
+        else if (a == "--gpu-wait") {
+            o.gpu_wait = next("--gpu-wait");
+            basalt::core::GpuWait w;
+            if (!basalt::core::parse_gpu_wait(o.gpu_wait, w)) { basalt::log::error("basalt", "--gpu-wait: auto, spin, yield, block or lazy"); return 2; }
+        }
         else if (a == "--gpu-plan") o.gpu_plan = true;
         else if (a == "--diag-gpu-cut") o.diag_gpu_cut = std::atoi(next("--diag-gpu-cut"));
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");

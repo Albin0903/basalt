@@ -1,6 +1,7 @@
 #include "gpu.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/gpu_wait.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -50,6 +51,23 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         basalt::log::error("basalt", "gpu %s: CUDA sees %d of the %zu GPUs chosen", o.gpu.empty() ? "0" : o.gpu.c_str(),
                            seen, choice.cards.size());
         return 2;
+    }
+    // --gpu-wait: each chosen card's context is made here, first, with the schedule flag (later inits keep it); lazy
+    // keeps CUDA's own wait and sleeps before it (core/gpu_wait.hpp)
+    {
+        basalt::core::GpuWait wait = basalt::core::GpuWait::Auto;
+        (void) basalt::core::parse_gpu_wait(o.gpu_wait, wait);   // checked where it was parsed
+        basalt::core::set_gpu_wait(wait);
+        if (wait == basalt::core::GpuWait::Spin || wait == basalt::core::GpuWait::Yield || wait == basalt::core::GpuWait::Block) {
+            const unsigned flag = wait == basalt::core::GpuWait::Block ? cudaDeviceScheduleBlockingSync
+                                  : wait == basalt::core::GpuWait::Yield ? cudaDeviceScheduleYield : cudaDeviceScheduleSpin;
+            for (int d = 0; d < (int) choice.cards.size(); ++d)
+                if (const cudaError_t e = cudaInitDevice(d, flag, cudaInitDeviceFlagsAreValid); e != cudaSuccess) {
+                    basalt::log::warn("basalt", "--gpu-wait %s: CUDA%d kept its default wait (%s)", o.gpu_wait.c_str(), d, cudaGetErrorString(e));
+                    (void) cudaGetLastError();
+                }
+        }
+        if (wait != basalt::core::GpuWait::Auto) basalt::log::info("basalt", "gpu wait: %s", o.gpu_wait.c_str());
     }
     // the cards the load receives: with several, each one's free memory before anything is loaded; the shares as given
     basalt::model::GpuCards& gc = o.gpus;

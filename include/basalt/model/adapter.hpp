@@ -469,6 +469,8 @@ public:
     /// Trim an elastic KV down to at least `keep` positions (0: down to its start base) and return freed VRAM to the expert
     /// tier. Returns the positions given back (0 without an elastic KV or when already at or below the target).
     virtual int64_t trim_kv(int64_t keep) { (void) keep; return 0; }
+    /// Windows: between requests, give back the commit WDDM charged for the GPU allocations made since the last sweep.
+    virtual void vram_commit_sweep() {}
     /// The VRAM reply line of the last set_vram_reserve or set_low_memory when the model writes its own (with what it
     /// lent and could lend); empty: the shared server writes its short line.  Taken once.
     virtual std::string take_vram_line() { return {}; }

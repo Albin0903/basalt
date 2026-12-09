@@ -26,6 +26,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/lazy_wait.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -686,6 +687,9 @@ private:
     int32_t last_tokens_[basalt::kernels::kVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
+    /// --gpu-wait lazy: the estimate of a window's last wait, by its tokens (a solo window) and by its rows (a batch
+    /// window, the last entry for every wider one)
+    std::array<basalt::core::LazyWait, 65> lazy_solo_{}, lazy_batch_{};
     cudaStream_t sh_cs_ = nullptr;
     cudaStream_t sh_hi_ = nullptr;   // the shared expert's side stream at the greatest priority
     cudaStream_t sh_hi2_ = nullptr;  // its up projection's, beside the gate projection

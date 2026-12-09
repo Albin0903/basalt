@@ -2081,7 +2081,9 @@ class ProcessEngine:
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:
             top = best(mine)
-            if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0:
+            if (pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or
+                    self.slot_held[top] == 0 or
+                    (shared_head(top) > 0 and shared_head(top) * 2 >= self.slot_held[top])):
                 return top
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:

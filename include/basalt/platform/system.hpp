@@ -78,4 +78,7 @@ ThreadWaits threads_in_disk_wait();
 /// started.
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr);
 
+/// Sleep for at least `micros` microseconds with sub-millisecond granularity where the OS gives one.
+void sleep_precise(int64_t micros);
+
 }  // namespace basalt::platform

@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -177,10 +178,29 @@ int resident_plan(Context& context) {
         }
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
+    // Single-GPU all-resident fast path: when every expert sits in VRAM and free VRAM holds own prompt buffers
+    // (at least a 4K-token chunk beyond the reserve and late allocations), prompts run in free VRAM with zero
+    // cache loans and zero upfront RAM copy of already-VRAM-resident experts.
+    bool all_resident_own_prompt = false;
+    if (stages.empty() && o.peer_devices.empty() && expert_total_bytes > 0 && cache_fill_bytes >= expert_total_bytes) {
+        size_t fb = 0, tb = 0;
+        if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+            const uint64_t reserve_est = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (1536ull << 20);
+            const uint64_t own_4k = basalt::prefill::Prefill::bytes_needed(g, ss, 4096);
+            if ((uint64_t) fb > reserve_est && (uint64_t) fb - reserve_est >= own_4k) {
+                all_resident_own_prompt = true;
+                basalt::log::info("basalt generate",
+                                  "all experts resident in VRAM with %.2f GiB free: prompt path uses free VRAM (no RAM copy)",
+                                  (double) fb / 1073741824.0);
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
     int64_t lend_from = -1;
     int64_t lend_chunk = o.prefill_chunk;
-    if (o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
+    if (!all_resident_own_prompt && o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
         int64_t chunk = o.prefill_chunk;
         const int64_t k = serve_loans::plan_lend(chunk, xcache, g, ss, o.prefill_auto, auto_ceiling,
                                                 (int) auto_lend_pct);
@@ -203,7 +223,7 @@ int resident_plan(Context& context) {
     }
     // the elastic KV's tail keeps its experts in RAM too (a slot lent to the KV becomes a CPU miss read from RAM),
     // below it the prompt path's lend region as before: the RAM decides how far down that goes, as it does today
-    if (kv_tail_slots > 0)
+    if (!all_resident_own_prompt && kv_tail_slots > 0)
         lend_from = lend_from >= 0 ? std::max<int64_t>(0, lend_from - kv_tail_slots) : xcache.slots() - kv_tail_slots;
     // ---- the start-up picks for the settings the user left out (peer-exclusive, resident RAM, pool affinity and
     // size): one pure rule over what this machine and pack have, so a given setting is never replaced.  The pool is

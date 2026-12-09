@@ -165,8 +165,12 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
         std::string ke;
         return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
     };
+    int dev = 0, sms = 0;
+    (void) cudaGetDevice(&dev);
+    (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
-    const int64_t n1 = std::min<int64_t>(o.prefill_chunk + 1, cap), n2 = std::min<int64_t>(o.prefill_chunk / 2 + 257, cap);
+    const int64_t warm_chunk = (sms > 0 && sms < 80) ? std::min<int64_t>(o.prefill_chunk, 4096) : o.prefill_chunk;
+    const int64_t n1 = std::min<int64_t>(warm_chunk + 1, cap), n2 = std::min<int64_t>(warm_chunk / 2 + 257, cap);
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;

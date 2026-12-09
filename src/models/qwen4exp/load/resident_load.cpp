@@ -38,14 +38,24 @@ int resident_load(Context& context) {
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
     if (o.resident_cpu_experts) {
+        const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
+        const uint64_t complement = expert_total_bytes - gpu_held;
+        if (complement == 0 && lend_from < 0) {
+            basalt::log::info("basalt generate",
+                              "resident RAM mode: all %lld experts are in GPU VRAM (0.00 GiB RAM copy, 0 swap spares)",
+                              (long long) xcache.resident());
+            if (o.serve) basalt::platform::watch_resident_ram(true, 0);
+            return prompt_split(context);
+        }
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(
                 "cannot determine the available RAM (no MemAvailable in /proc/meminfo, or a malformed cgroup memory "
                 "limit or memory.stat), which the resident RAM mode (--resident-experts) sizes its copy of the "
                 "experts from");
-        // --peer-exclusive: peer swaps take places too (an evicted peer expert goes to one)
-        if (adapt_fast_on)
+        // --peer-exclusive: peer swaps take places too (an evicted peer expert goes to one). Skip spares when
+        // every expert is already on GPU (complement == 0): adaptive swaps have no off-GPU experts to trade.
+        if (adapt_fast_on && complement > 0)
             src.set_spares(o.peer_exclusive ? o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)
                                             : o.adapt_swaps * kSatBoost);
         // the copy leaves the reserve free (or the legacy headroom, when larger), and the driver's tracking of the
@@ -54,7 +64,7 @@ int resident_load(Context& context) {
         uint64_t resident_headroom =
             std::max(o.resident_headroom, reserve) + basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes());
         // the adaptive swaps' exchange buffers, before the copy reads the free memory
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !adapt_fast_on &&
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !adapt_fast_on && complement > 0 &&
             !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
             basalt::log::error("basalt", "CPU expert residency: %s", err.c_str());
             return 1;
@@ -65,8 +75,6 @@ int resident_load(Context& context) {
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
         {
-            const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
-            const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
             const bool have_hm = basalt::platform::host_available_memory(hm);
             const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
