@@ -45,6 +45,13 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 bool QfnEngine::zero_slot(int b, std::string& e) {
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
+    if (ver.fold_on()) {   // the fold's stash lands, and every stream stops writing the slot (a window that failed after its launch)
+        if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("zeroing", e)) {
+            ver.fold_zeroed(b, false);
+            return false;
+        }
+        if (!ver.fold_zero_check(b, e)) return false;   // check mode: the outgoing state compared before it is erased
+    }
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -53,9 +60,11 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
+            ver.fold_zeroed(b, false);
             return false;
         }
     }
+    ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
@@ -142,6 +151,16 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
+    // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone
+    if (positions <= 0 && ver.fold_on()) {
+        if (solo_bound_ != nullptr && solo_b_ == b) solo_leave(e);   // its solo windows end with it
+        e.clear();
+        if (!commit_settle(e) || !ver.wait_commit(e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+        if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+    }
     if (kv_floor <= 0) return;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
@@ -265,6 +284,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
     if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
+    if (save && !gdn_current(b, "save", false, e)) return false;
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -324,7 +344,18 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
             }
         }
     }
-    return cards_idle("running state", e);
+    return cards_idle("running state", e) && ver.fold_restored(b, e);
+}
+
+bool QfnEngine::gdn_current(int b, const char* why, bool writes, std::string& e) {
+    return !ver.fold_on() || ver.fold_settle(&b, 1, why, writes, e);
+}
+
+// a restore writes the slot's state: every stream idle first, then the fold holds the slot until slot_running_restored
+bool QfnEngine::slot_restore_begin(int b, std::string& e) {
+    if (!ver.fold_on()) return true;
+    solo_leave(e);
+    return commit_settle(e) && ver.wait_commit(e) && cards_idle("running state", e) && ver.fold_restore_begin(b, e);
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's
@@ -520,6 +551,10 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    // claim the slot before anything the read can touch: the serving round reclaims the kept regions only while no read
+    // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
+    const bool claimed = reading_claims.claim(b);
+    ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
@@ -623,19 +658,22 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (mtp_on) {
         mtp.set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
-        if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
+        const bool mtp_first = claimed;   // the slot's first admission is this read's part
+        if (mtp_first) {   // the request's first part: the drafter's row subset learns the prompt
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);
         }
     }
-    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    if (df_on) {
+        const bool df_first = claimed;
+        if (df_first) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    }
     if (!df_rings(b, e)) return 1;
     df_read_sess = b;
-    reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };
     sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
     struct Others {
-        bool& f;
+        std::atomic<bool>& f;
         ~Others() { f = false; }
     } others{read_others_};
     read_others_ = r.others;
@@ -668,6 +706,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     sp.should_stop = nullptr;
     read_no_split_ = false;
     committed = ok;
+    claim_guard.set_keep(ok);   // a completed read's claim stays for read_finish; a failed read rolls it back
     return ok ? 0 : 1;
 }
 
@@ -719,7 +758,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
 }
 
 bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
-    reading_.erase(b);
+    reading_claims.finish(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
     return read_release(hist, true, e);

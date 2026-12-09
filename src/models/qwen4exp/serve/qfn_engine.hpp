@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "reading_claims.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -97,7 +98,6 @@ namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerP
 #include <iterator>
 #include <sstream>
 #include <string>
-#include <set>
 #include <tuple>
 #include <vector>
 #include "basalt/log.hpp"
@@ -436,6 +436,7 @@ private:
     int32_t win_out[basalt::kernels::kVerifyMaxT] = {};
     int win_rows{};
     int win_segs{};
+    uint64_t win_ticket{};   // the GDN fold's ticket of the last window (Verifier::fold_ticket)
     bool commit_open{};
     std::vector<uint8_t> kv_wait{};
     bool slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
@@ -597,10 +598,11 @@ private:
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
     bool solo_enter(int b, int64_t pos);
+    std::string solo_err_{};   ///< why solo_enter refused with an error (a settle failed) rather than a routing decision
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
-    bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
+    std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
     basalt::model::Result solo_kept(int keep);
@@ -641,6 +643,11 @@ private:
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
+    /// The slot's GDN state current before another path reads (`writes` false) or writes it (--exp gdn_fold): its pending
+    /// rows replayed; refused while the state is indeterminate or being restored.
+    bool gdn_current(int b, const char* why, bool writes, std::string& e);
+    bool slot_restore_begin(int b, std::string& e);
+    int fold_selftest(const std::vector<QfnSession*>& ss);   ///< --exp gdn_fold_selftest (fold_selftest.cpp)
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
@@ -681,7 +688,7 @@ private:
     std::vector<basalt::model::ModelSession::CardExperts> cards_experts();
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
-    std::set<int> reading_{};          ///< the slots whose prompt read is open
+    ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};

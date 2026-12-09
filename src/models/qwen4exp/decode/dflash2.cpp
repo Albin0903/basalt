@@ -13,6 +13,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
@@ -323,7 +324,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     // in place
     void* q8_tmp = nullptr;
     size_t q8_cap = 0;
-    auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
+    // --exp df_fp4=N: Q8_0 projections rounded to NVFP4 planes at load (1: MLP, 2: + attention, 3: + fc); drafts only
+    const int df_fp4 = (int) basalt::core::exp_flag("df_fp4", 0);
+    auto mat = [&](const std::string& name, int64_t rows, int64_t K, int lvl = 99) -> Mat {
         Mat m;
         uint64_t off = 0;
         std::string type;
@@ -350,6 +353,16 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             m.fmt = wg::Format::Nvfp4;
             return m;
         }
+        if (df_fp4 >= lvl && type == "Q8_0" && kernels::nvfp4p::fits(rows, K) && K % 32 == 0) {
+            void* pl = dev(kernels::nvfp4p::bytes(rows, K), ok);
+            float* sc = (float*) dev(sizeof(float), ok);
+            if (!ok) { err = "dflash2: out of device memory"; return m; }
+            kernels::nvfp4p::from_q8(w_ + off, rows, K, pl, sc, nullptr);
+            m.w = (const uint8_t*) pl;
+            m.scale = sc;
+            m.fmt = wg::Format::Nvfp4;
+            return m;
+        }
         const size_t n = (size_t) (rows * K) / 32 * 34;
         if (n > q8_cap) {
             if (q8_tmp) cudaFree(q8_tmp);
@@ -363,7 +376,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return m;
     };
     const int groups = (int) (N / c_.conv_group);
-    fc_ = mat("fc.weight", N, N * NT);
+    fc_ = mat("fc.weight", N, N * NT, 3);
     hidden_norm_ = f32("hidden_norm.weight", N);
     norm_ = f32("norm.weight", N);
     sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
@@ -377,13 +390,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     for (int l = 0; l < c_.layers && err.empty(); ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
         Layer& D = L_[(size_t) l];
-        D.q = mat(p + "self_attn.q_proj.weight", AQ, N);
-        D.k = mat(p + "self_attn.k_proj.weight", KV, N);
-        D.v = mat(p + "self_attn.v_proj.weight", KV, N);
-        D.o = mat(p + "self_attn.o_proj.weight", N, AQ);
-        D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N);
-        D.up = mat(p + "mlp.up_proj.weight", c_.ff, N);
-        D.down = mat(p + "mlp.down_proj.weight", N, c_.ff);
+        D.q = mat(p + "self_attn.q_proj.weight", AQ, N, 2);
+        D.k = mat(p + "self_attn.k_proj.weight", KV, N, 2);
+        D.v = mat(p + "self_attn.v_proj.weight", KV, N, 2);
+        D.o = mat(p + "self_attn.o_proj.weight", N, AQ, 2);
+        D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N, 1);
+        D.up = mat(p + "mlp.up_proj.weight", c_.ff, N, 1);
+        D.down = mat(p + "mlp.down_proj.weight", N, c_.ff, 1);
         D.conv_a = mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
         D.conv_f = mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
         // a call's matrices share one format (q, k and v; gate and up; the commit's k and v)

@@ -201,7 +201,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
-        const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer(l - 1) && !cvec().covers(l - 1);
+        const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer_win(l - 1, n) && !cvec().covers(l - 1);
         const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
@@ -494,7 +494,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
-    if (dm || v_.tile_type(l) != 0) {}
+    if (dm || v_.tile_type_win(l, n) != 0) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

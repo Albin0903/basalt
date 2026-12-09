@@ -54,9 +54,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
     };
-    // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
+    // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type_win): every entry's bits are its own at any window size
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below
-    const int tty = v_.tile_type(l);
+    const int tty = v_.tile_type_win(l, n);
     auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
                      const int32_t* gt, float* dst_buf) {
         const auto& f = lay.fmt[(size_t) l];

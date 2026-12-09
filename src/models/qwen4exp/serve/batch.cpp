@@ -23,7 +23,7 @@ uint64_t QfnEngine::row_hash(int t) {
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool QfnEngine::round_begin(int running, std::string& e) {
     if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
-    if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
+    if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
         release_kept_own();
     }
     const Clock::time_point rb0 = Clock::now();
@@ -225,11 +225,13 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (drive.d.failed) ver.fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
+    if (ver.fold_on()) win_ticket = ver.fold_ticket();
     measure_link();
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
     ++bt_windows;

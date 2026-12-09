@@ -40,6 +40,12 @@ int Verifier::tile_type(int64_t l) const {
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
     return 0;
 }
+int Verifier::tile_type_win(int64_t l, int n) const {
+    static const int min_rows = (int) basalt::core::exp_flag("tile_min", 0);
+    const int t = tile_type(l);
+    if (t == 40 && n < min_rows) return 0;
+    return t;
+}
 using namespace verify_detail;
 
 // The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)

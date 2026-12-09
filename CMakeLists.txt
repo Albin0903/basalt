@@ -192,6 +192,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/qfn_commands.cpp
+  src/models/qwen4exp/serve/fold_selftest.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
@@ -246,6 +247,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+  # the GDN fold's books: windows, keeps, settles, restores, zeros and their refusals (host only)
+  add_executable(qwen4exp_fold_book_test tests/models/qwen4exp/fold_book_test.cpp)
+  target_include_directories(qwen4exp_fold_book_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_fold_book_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_fold_book_test COMMAND qwen4exp_fold_book_test)
   add_executable(qwen4exp_verify_table_puts_test tests/models/qwen4exp/verify_table_puts_test.cpp)
   target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)
@@ -254,6 +260,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_slot_read_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_slot_read_test COMMAND qwen4exp_slot_read_test)
+  # the reading_ claim protocol: a read's claim gates the serving round's reclaim of the kept buffers (host only)
+  add_executable(qwen4exp_reading_claims_test tests/models/qwen4exp/serve/reading_claims_test.cpp)
+  target_include_directories(qwen4exp_reading_claims_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_reading_claims_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_reading_claims_test COMMAND qwen4exp_reading_claims_test)
   # the elastic KV line's text: the one-card line, then a part per later card (host only)
   add_executable(qwen4exp_kv_line_test tests/models/qwen4exp/serve/kv_line_test.cpp)
   target_include_directories(qwen4exp_kv_line_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1697,6 +1708,19 @@ target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
 set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the window recurrence with pending rows folded in against their commit and then the window, bitwise (synthetic, GPU,
+# no model; --bench)
+add_executable(gdn_fold_parity tests/models/qwen4exp/kernels/gdn_fold_parity.cpp)
+target_include_directories(gdn_fold_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(gdn_fold_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_fold_parity COMMAND gdn_fold_parity)
+set_tests_properties(gdn_fold_parity PROPERTIES SKIP_RETURN_CODE 77)
+if(BASALT_BUILD_BENCH)
+  # the window recurrence with replayed rows against the separate commit of those rows (synthetic, GPU, no model)
+  add_executable(gdn_commit_fuse_bench tests/models/qwen4exp/kernels/gdn_commit_fuse_bench.cpp)
+  target_include_directories(gdn_commit_fuse_bench PRIVATE ${_gpu_include_directories})
+  target_link_libraries(gdn_commit_fuse_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+endif()
 # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)
@@ -1981,7 +2005,7 @@ endif()
 # INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
 add_executable(kv_q8_parity tests/models/qwen4exp/kernels/kv_q8_parity.cpp)
 target_include_directories(kv_q8_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_q8_parity COMMAND kv_q8_parity)
 
 # Decode attention for a few queries vs qsa_decode_attn_batch + the gate, bitwise (GPU, synthetic, no model).
@@ -2730,6 +2754,11 @@ if(BUILD_TESTING)
   target_include_directories(prefill_ple_warm_test PRIVATE src)
   target_link_libraries(prefill_ple_warm_test PRIVATE warnings Threads::Threads)
   basalt_cpu_test(NAME prefill_ple_warm_test COMMAND prefill_ple_warm_test)
+  # the warm-up blocks its caller and spawns no thread, and survives warm-ups beside driver traffic
+  add_executable(prefill_ple_warm_race_test tests/models/qwen4exp/prefill/prefill_ple_warm_race_test.cpp)
+  target_link_libraries(prefill_ple_warm_race_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_ple_warm_race_test COMMAND prefill_ple_warm_race_test)
+  set_tests_properties(prefill_ple_warm_race_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
